@@ -1,4 +1,3 @@
-version: "3.8"
 services:
   koga-bot:
     image: ghcr.io/breno-hof/discord-bot-koga:main

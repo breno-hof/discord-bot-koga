@@ -70,34 +70,46 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Substitute environment variables in docker-compose.yml
+      - name: Substitute non-secret variables in docker-compose.yml
         env:
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID }}
-          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
           # Valores padrão quando a variável não existe no ambiente production
           RIOT_REGION: ${{ vars.RIOT_REGION || 'americas' }}
           POLLING_INTERVAL_MINUTES: ${{ vars.POLLING_INTERVAL_MINUTES || '5' }}
           POLLING_DELAY_MS: ${{ vars.POLLING_DELAY_MS || '1500' }}
-        # envsubst não entende ${VAR:-padrão}; por isso os padrões ficam acima e o compose usa ${VAR}
+        # Só as variáveis listadas são trocadas. Os segredos ficam como ${VAR} no compose
+        # e o Docker os lê do .env que a Hostinger grava a partir do campo "environment",
+        # assim nenhum token fica escrito no docker-compose.yml do servidor.
+        # envsubst não entende ${VAR:-padrão}; por isso os padrões ficam acima.
         run: |
-          envsubst < infra/prod/docker-compose.yml > /tmp/docker-compose-deploy.yml
+          envsubst '${RIOT_REGION} ${POLLING_INTERVAL_MINUTES} ${POLLING_DELAY_MS}' \
+            < infra/prod/docker-compose.yml > /tmp/docker-compose-deploy.yml
 
       - name: Deploy Docker project on Hostinger
         env:
           HOSTINGER_API_TOKEN: ${{ secrets.HOSTINGER_API_TOKEN }}
           HOSTINGER_VPS_ID: ${{ secrets.HOSTINGER_VPS_ID }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID }}
+          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
         run: |
-          COMPOSE_CONTENT=$(cat /tmp/docker-compose-deploy.yml)
+          # O JSON é montado em Python, lendo os segredos do ambiente: um caractere especial
+          # num segredo não quebra o corpo da requisição.
+          PAYLOAD=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "project_name": os.environ["PROJECT_NAME"],
+              "content": open("/tmp/docker-compose-deploy.yml").read(),
+              "environment": "\n".join(
+                  f"{k}={os.environ[k]}" for k in ("DISCORD_TOKEN", "DISCORD_CLIENT_ID", "RIOT_API_KEY")
+              ),
+          }))
+          PY
+          )
           RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
             "https://developers.hostinger.com/api/vps/v1/virtual-machines/${HOSTINGER_VPS_ID}/docker" \
             -H "Authorization: Bearer ${HOSTINGER_API_TOKEN}" \
             -H "Content-Type: application/json" \
-            -d "{
-              \"project_name\": \"${{ env.PROJECT_NAME }}\",
-              \"content\": $(echo "$COMPOSE_CONTENT" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'),
-              \"environment\": \"DISCORD_TOKEN=${{ secrets.DISCORD_TOKEN }}\nDISCORD_CLIENT_ID=${{ secrets.DISCORD_CLIENT_ID }}\nRIOT_API_KEY=${{ secrets.RIOT_API_KEY }}\"
-            }")
+            --data-binary @- <<< "$PAYLOAD")
           HTTP_STATUS=$(echo "$RESPONSE" | tail -n1)
           BODY=$(echo "$RESPONSE" | head -n-1)
           echo "HTTP Status: $HTTP_STATUS"
